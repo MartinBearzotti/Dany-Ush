@@ -1,12 +1,41 @@
-// Vercel serverless: reels de TikTok sin RSS.app (automático + respaldo manual con miniaturas frescas)
+// Vercel serverless: reels de TikTok sin RSS.app (links manuales + miniaturas frescas)
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36";
 const HEAD = { "User-Agent": UA, "Accept-Language": "es-AR,es;q=0.9" };
 
-// SI NO CARGAN SOLOS, pegá acá los links de los reels entre comillas y con coma al final:
 const VIDEOS_MANUALES = [
-  // "https://www.tiktok.com/@dany_ush_oficial/video/1234567890123456789",
-  // "https://www.tiktok.com/@dany_ush_oficial/video/9876543210987654321",
+  "https://www.tiktok.com/@dany_ush_oficial/video/7712224869928209665?lang=es",
+  "https://www.tiktok.com/@dany_ush_oficial/video/7715491049078033670?lang=es",
 ];
+
+const limpiarUrl = (u) =>
+  String(u || "")
+    .replace(/\\u002F/g, "/")
+    .replace(/\\u0026/g, "&")
+    .replace(/&amp;/g, "&")
+    .trim();
+
+async function leerSeguidores(user) {
+  try {
+    const r = await fetch(`https://www.tiktok.com/@${user}`, {
+      signal: AbortSignal.timeout(2500),
+      headers: HEAD,
+    });
+    if (!r.ok) return null;
+    const html = await r.text();
+    const j = html.match(/<script[^>]+id="__UNIVERSAL_DATA_FOR_HYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
+    if (j) {
+      try {
+        const ui = JSON.parse(j[1])?.__DEFAULT_SCOPE__?.["webapp.user-detail"]?.userInfo;
+        const n = Number(ui?.statsV2?.followerCount ?? ui?.stats?.followerCount);
+        if (n > 0) return n;
+      } catch (_) {}
+    }
+    const m = html.match(/"followerCount":\s*"?(\d+)/);
+    return m ? Number(m[1]) : null;
+  } catch (_) {
+    return null;
+  }
+}
 
 async function pedirOembed(id, user) {
   try {
@@ -22,107 +51,78 @@ async function pedirOembed(id, user) {
   }
 }
 
-async function leerPerfil(user) {
-  let seguidores = null;
-  const videos = [];
+async function buscarThumbRespaldo(id, user) {
   try {
-    const r = await fetch(`https://www.tiktok.com/@${user}`, {
+    const r = await fetch(`https://www.tiktok.com/embed/v2/${id}`, {
       signal: AbortSignal.timeout(3500),
       headers: HEAD,
     });
-    if (!r.ok) return { seguidores, videos };
-    const html = await r.text();
-
-    const match = html.match(/<script[^>]+id="__UNIVERSAL_DATA_FOR_HYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
-    if (match) {
-      const json = JSON.parse(match[1]);
-      const scope = json?.__DEFAULT_SCOPE__ || {};
-      const ui = scope["webapp.user-detail"]?.userInfo;
-      const n = Number(ui?.statsV2?.followerCount ?? ui?.stats?.followerCount);
-      if (n > 0) seguidores = n;
-
-      // Intenta leer la lista de videos si TikTok la incluyó en la página
-      const lista = scope["webapp.user-detail"]?.itemList || Object.values(json?.ItemModule || {});
-      for (const it of lista.slice(0, 12)) {
-        const id = String(it?.id || "");
-        if (!id) continue;
-        const fecha = it?.createTime ? new Date(Number(it.createTime) * 1000).toUTCString() : "";
-        const thumb = it?.video?.cover || it?.video?.originCover || it?.video?.dynamicCover || "";
-        const vistas = Number(it?.statsV2?.playCount ?? it?.stats?.playCount);
-        videos.push({
-          id,
-          titulo: it?.desc || "Reel de TikTok",
-          fecha,
-          thumb,
-          ...(Number.isFinite(vistas) ? { vistas } : {}),
-        });
-      }
-    }
-
-    if (!seguidores) {
-      const m = html.match(/"followerCount":\s*"?(\d+)/);
-      if (m) seguidores = Number(m[1]);
+    if (r.ok) {
+      const t = await r.text();
+      const m =
+        t.match(/"(?:originCover|cover|dynamicCover)":"([^"]+)"/) ||
+        t.match(/property="og:image" content="([^"]+)"/);
+      if (m?.[1]) return limpiarUrl(m[1]);
     }
   } catch (_) {}
-  return { seguidores, videos };
-}
 
-async function cargarManuales(links, user) {
-  const ids = links
-    .map((l) => (String(l).match(/\/video\/(\d+)/) || [])[1])
-    .filter(Boolean);
+  try {
+    const r = await fetch(`https://www.tiktok.com/@${user}/video/${id}`, {
+      signal: AbortSignal.timeout(3500),
+      headers: HEAD,
+    });
+    if (r.ok) {
+      const t = await r.text();
+      const m = t.match(/property="og:image" content="([^"]+)"/);
+      if (m?.[1]) return limpiarUrl(m[1]);
+    }
+  } catch (_) {}
 
-  const resultados = await Promise.all(
-    ids.map(async (id) => {
-      const data = await pedirOembed(id, user);
-      return {
-        id,
-        titulo: data?.title || "Reel de TikTok",
-        fecha: "",
-        thumb: data?.thumbnail_url || "",
-      };
-    })
-  );
-  return resultados;
+  return "";
 }
 
 export default async function handler(req, res) {
   const user = process.env.TIKTOK_USER || "dany_ush_oficial";
   const debug = new URL(req.url, "http://x").searchParams.has("debug");
 
-  const perfil = await leerPerfil(user);
-  let videos = perfil.videos;
-  let fuente = videos.length ? "automatico" : "ninguno";
+  const ids = VIDEOS_MANUALES
+    .map((l) => (String(l).match(/\/video\/(\d+)/) || [])[1])
+    .filter(Boolean);
 
-  // Si TikTok no entregó la lista automática, usa los links de VIDEOS_MANUALES
-  if (!videos.length && VIDEOS_MANUALES.length) {
-    videos = await cargarManuales(VIDEOS_MANUALES, user);
-    fuente = "manual";
-  }
-
-  // Si algún video vino sin miniatura, la busca fresca con oEmbed
-  await Promise.all(
-    videos.map(async (v) => {
-      if (!v.thumb) {
-        const data = await pedirOembed(v.id, user);
-        if (data?.thumbnail_url) v.thumb = data.thumbnail_url;
-      }
-    })
-  );
+  const [seguidores, videos] = await Promise.all([
+    leerSeguidores(user),
+    Promise.all(
+      ids.map(async (id, idx) => {
+        const originalUrl = VIDEOS_MANUALES[idx];
+        const data = await pedirOembed(id, user);
+        let thumb = limpiarUrl(data?.thumbnail_url || "");
+        if (!thumb) {
+          thumb = await buscarThumbRespaldo(id, user);
+        }
+        return {
+          id,
+          titulo: data?.title || "Reel de TikTok",
+          fecha: "",
+          url: originalUrl,
+          thumb,
+        };
+      })
+    ),
+  ]);
 
   const out = { videos };
-  if (perfil.seguidores) out.seguidores = perfil.seguidores;
+  if (seguidores) out.seguidores = seguidores;
   if (!videos.length) {
-    out.aviso = "TikTok bloqueó la lista automática. Pegá los links en VIDEOS_MANUALES dentro de api/tiktok.js";
+    out.aviso = "No hay links configurados en VIDEOS_MANUALES";
   }
   if (debug) {
     out.debug = {
-      fuente,
+      fuente: "manual",
       reels: videos.length,
       conMiniatura: videos.filter((v) => v.thumb).length,
     };
   }
 
-  res.setHeader("Cache-Control", videos.length && !debug ? "s-maxage=300, stale-while-revalidate=600" : "no-store");
+  res.setHeader("Cache-Control", videos.some((v) => v.thumb) && !debug ? "s-maxage=300, stale-while-revalidate=600" : "no-store");
   res.status(200).json(out);
 }
